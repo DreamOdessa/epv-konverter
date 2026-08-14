@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0d10" />
+  <title>EPV → MP4</title>
+  <style>
+    *{box-sizing:border-box} body{margin:0;background:#0b0d10;color:#f4f6f8;font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;min-height:100vh;display:grid;place-items:center;padding:20px}
+    .app{width:min(760px,100%);background:#12161b;border:1px solid #252b33;border-radius:24px;padding:24px;box-shadow:0 24px 80px rgba(0,0,0,.35)}
+    h1{font-size:clamp(30px,6vw,48px);margin:0 0 8px;letter-spacing:-1.5px}
+    .sub{color:#9aa5b1;margin:0 0 22px;line-height:1.5}
+    .drop{border:1.5px dashed #3b4652;border-radius:18px;padding:34px 20px;text-align:center;cursor:pointer;transition:.2s;background:#0e1216}
+    .drop.drag{border-color:#fff;background:#161c22;transform:scale(1.01)}
+    .drop strong{display:block;font-size:18px;margin-bottom:8px}.muted{color:#84909d;font-size:14px}
+    input[type=file]{display:none}
+    .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
+    .card{background:#0e1216;border:1px solid #242a31;border-radius:14px;padding:14px}
+    label{display:block;font-size:13px;color:#9aa5b1;margin-bottom:8px}
+    select{width:100%;background:#171c22;color:#fff;border:1px solid #303842;border-radius:10px;padding:11px;font-size:15px}
+    .actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}
+    button{appearance:none;border:0;border-radius:12px;padding:13px 18px;font-size:15px;font-weight:700;cursor:pointer}
+    .primary{background:#fff;color:#07090b;flex:1}.secondary{background:#232a31;color:#fff}
+    button:disabled{opacity:.45;cursor:not-allowed}
+    .status{margin-top:16px;background:#0e1216;border:1px solid #242a31;border-radius:14px;padding:14px;display:none}
+    .bar{height:8px;background:#21272e;border-radius:99px;overflow:hidden;margin-top:10px}.bar>div{height:100%;background:#fff;width:0%;transition:width .18s}
+    .log{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#8f9aa6;max-height:130px;overflow:auto;white-space:pre-wrap;margin-top:10px}
+    .ok{color:#a9f5c7}.err{color:#ff9d9d}.file{margin-top:12px;color:#dce3ea;font-size:14px;word-break:break-all}
+    .privacy{margin-top:16px;font-size:12px;color:#687482;text-align:center}
+    @media(max-width:600px){.grid{grid-template-columns:1fr}.app{padding:18px;border-radius:18px}.actions{flex-direction:column}.primary{width:100%}}
+  </style>
+</head>
+<body>
+  <main class="app">
+    <h1>EPV → MP4</h1>
+    <p class="sub">Конвертер записей камер с сырым H.265/HEVC внутри. Файл обрабатывается прямо на устройстве — видео никуда не загружается.</p>
+
+    <div class="drop" id="drop">
+      <strong>Перетащи EPV сюда</strong>
+      <span class="muted">или нажми, чтобы выбрать файл</span>
+      <input id="file" type="file" accept=".epv,video/*,application/octet-stream">
+    </div>
+    <div class="file" id="fileName"></div>
+
+    <div class="grid">
+      <div class="card">
+        <label for="fps">Частота кадров</label>
+        <select id="fps">
+          <option value="15" selected>15 FPS — типично для камеры</option>
+          <option value="20">20 FPS</option>
+          <option value="25">25 FPS</option>
+          <option value="30">30 FPS</option>
+        </select>
+      </div>
+      <div class="card">
+        <label for="mode">Режим</label>
+        <select id="mode">
+          <option value="copy" selected>Быстро — без потери качества (HEVC)</option>
+          <option value="h264">Совместимый — H.264 (медленнее)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button class="primary" id="go" disabled>Конвертировать в MP4</button>
+      <button class="secondary" id="cancel" disabled>Отмена</button>
+    </div>
+
+    <section class="status" id="status">
+      <div id="statusText">Подготовка…</div>
+      <div class="bar"><div id="progress"></div></div>
+      <div class="log" id="log"></div>
+    </section>
+
+    <div class="privacy">Для первого запуска нужен интернет, чтобы загрузить FFmpeg WebAssembly (~30 МБ). Сам EPV остаётся локально.</div>
+  </main>
+
+<script type="module">
+import { FFmpeg } from 'https://esm.sh/@ffmpeg/ffmpeg@0.12.15';
+import { fetchFile, toBlobURL } from 'https://esm.sh/@ffmpeg/util@0.12.2';
+
+const $ = s => document.querySelector(s);
+const drop = $('#drop'), input = $('#file'), go = $('#go'), cancel = $('#cancel');
+const status = $('#status'), statusText = $('#statusText'), logEl = $('#log'), progress = $('#progress');
+let chosen = null, ffmpeg = null, running = false;
+
+function log(t){ logEl.textContent += t + "\n"; logEl.scrollTop = logEl.scrollHeight; }
+function setStatus(t, cls=''){ status.style.display='block'; statusText.className=cls; statusText.textContent=t; }
+function pick(f){
+  if(!f) return;
+  chosen=f;
+  $('#fileName').textContent = `${f.name} · ${(f.size/1024/1024).toFixed(1)} МБ`;
+  go.disabled=false;
+}
+drop.onclick=()=>input.click();
+input.onchange=e=>pick(e.target.files[0]);
+['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('drag')}));
+['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('drag')}));
+drop.addEventListener('drop',e=>pick(e.dataTransfer.files[0]));
+
+async function ensureFFmpeg(){
+  if(ffmpeg) return ffmpeg;
+  setStatus('Загружаю движок FFmpeg…');
+  ffmpeg = new FFmpeg();
+  ffmpeg.on('log', ({message}) => log(message));
+  ffmpeg.on('progress', ({progress:p}) => {
+    if(Number.isFinite(p)) progress.style.width = `${Math.max(0,Math.min(1,p))*100}%`;
+  });
+  const base='https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm';
+  const coreURL = await toBlobURL(`${base}/ffmpeg-core.js`, 'text/javascript');
+  const wasmURL = await toBlobURL(`${base}/ffmpeg-core.wasm`, 'application/wasm');
+  await ffmpeg.load({coreURL, wasmURL});
+  return ffmpeg;
+}
+
+go.onclick=async()=>{
+  if(!chosen || running) return;
+  running=true; go.disabled=true; cancel.disabled=false; logEl.textContent=''; progress.style.width='0%';
+  const fps=$('#fps').value;
+  const mode=$('#mode').value;
+  const inName='input.epv', outName='output.mp4';
+
+  try{
+    const ff=await ensureFFmpeg();
+    setStatus('Читаю EPV…');
+    await ff.writeFile(inName, await fetchFile(chosen));
+
+    let args;
+    if(mode==='copy'){
+      args=['-f','hevc','-r',fps,'-i',inName,'-map','0:v:0','-c:v','copy','-tag:v','hvc1','-movflags','+faststart',outName];
+    }else{
+      args=['-f','hevc','-r',fps,'-i',inName,'-map','0:v:0','-c:v','libx264','-preset','veryfast','-crf','22','-pix_fmt','yuv420p','-movflags','+faststart',outName];
+    }
+
+    setStatus(mode==='copy' ? 'Упаковываю H.265 в MP4…' : 'Перекодирую в H.264…');
+    const code=await ff.exec(args);
+    if(code!==0) throw new Error('FFmpeg завершился с кодом '+code);
+
+    const data=await ff.readFile(outName);
+    const blob=new Blob([data.buffer],{type:'video/mp4'});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement('a');
+    const baseName=chosen.name.replace(/\.[^.]+$/,'');
+    a.href=url; a.download=`${baseName}.mp4`; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),60000);
+    progress.style.width='100%';
+    setStatus('Готово — MP4 скачан.', 'ok');
+
+    try{ await ff.deleteFile(inName); await ff.deleteFile(outName); }catch{}
+  }catch(e){
+    console.error(e);
+    setStatus('Ошибка: '+(e?.message||e), 'err');
+    log(String(e?.stack||e));
+  }finally{
+    running=false; go.disabled=!chosen; cancel.disabled=true;
+  }
+};
+
+cancel.onclick=async()=>{
+  if(!running || !ffmpeg) return;
+  setStatus('Останавливаю…');
+  try{ ffmpeg.terminate(); }catch{}
+  ffmpeg=null; running=false; go.disabled=!chosen; cancel.disabled=true;
+  setStatus('Остановлено.');
+};
+</script>
+</body>
+</html>
